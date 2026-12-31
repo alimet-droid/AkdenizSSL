@@ -1,0 +1,145 @@
+name: Build Play Store AAB & Android APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Uygulama sürüm adı (örn: 1.0.0)'
+        required: false
+        default: '1.0.0'
+      version_code:
+        description: 'Google Play versionCode (boş bırakılırsa otomatik artar)'
+        required: false
+        default: ''
+      application_id:
+        description: 'Google Play Paket Adı / Application ID'
+        required: false
+        default: 'com.fortiquick.android'
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build bundled web UI for offline Android package
+        run: |
+          npm install --legacy-peer-deps --no-audit --no-fund
+          npm run build
+          rm -rf android-app/app/src/main/assets
+          mkdir -p android-app/app/src/main/assets
+          cp -r dist/* android-app/app/src/main/assets/
+          rm -rf android-app/app/src/main/assets/assets/aistudio
+          rm -f android-app/app/src/main/assets/sw.js android-app/app/src/main/assets/workbox-*.js android-app/app/src/main/assets/registerSW.js
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Resolve version & signing configuration
+        id: config
+        env:
+          PLAY_KEYSTORE_BASE64: ${{ secrets.PLAY_KEYSTORE_BASE64 }}
+          PLAY_KEYSTORE_PASSWORD: ${{ secrets.PLAY_KEYSTORE_PASSWORD }}
+          PLAY_KEY_ALIAS: ${{ secrets.PLAY_KEY_ALIAS }}
+          PLAY_KEY_PASSWORD: ${{ secrets.PLAY_KEY_PASSWORD }}
+          INPUT_VERSION_NAME: ${{ github.event.inputs.version_name }}
+          INPUT_VERSION_CODE: ${{ github.event.inputs.version_code }}
+          INPUT_APP_ID: ${{ github.event.inputs.application_id }}
+        run: |
+          VERSION_NAME="${INPUT_VERSION_NAME:-1.0.0}"
+          VERSION_CODE="${INPUT_VERSION_CODE:-$GITHUB_RUN_NUMBER}"
+          APP_ID="${INPUT_APP_ID:-com.fortiquick.android}"
+
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "application_id=$APP_ID" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$PLAY_KEYSTORE_BASE64" ] && [ -n "$PLAY_KEYSTORE_PASSWORD" ] && [ -n "$PLAY_KEY_ALIAS" ] && [ -n "$PLAY_KEY_PASSWORD" ]; then
+            echo "$PLAY_KEYSTORE_BASE64" | base64 --decode > android-app/release-keystore.jks
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Play Store release imzalama anahtarı algılandı."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "PLAY_KEYSTORE_* secret bilgileri tanımlı değil — imzasız AAB ve test APK derlenecek."
+          fi
+
+      - name: Build Signed Play Store AAB & Release APK
+        if: steps.config.outputs.signed == 'true'
+        working-directory: android-app
+        env:
+          PLAY_KEYSTORE_PATH: release-keystore.jks
+          PLAY_KEYSTORE_PASSWORD: ${{ secrets.PLAY_KEYSTORE_PASSWORD }}
+          PLAY_KEY_ALIAS: ${{ secrets.PLAY_KEY_ALIAS }}
+          PLAY_KEY_PASSWORD: ${{ secrets.PLAY_KEY_PASSWORD }}
+        run: |
+          gradle bundleRelease assembleRelease --no-daemon \
+            -PapplicationId="${{ steps.config.outputs.application_id }}" \
+            -PversionCode="${{ steps.config.outputs.version_code }}" \
+            -PversionName="${{ steps.config.outputs.version_name }}"
+
+      - name: Build Unsigned Play Store AAB & Debug APK (Fallback)
+        if: steps.config.outputs.signed != 'true'
+        working-directory: android-app
+        run: |
+          gradle bundleRelease assembleDebug --no-daemon \
+            -PapplicationId="${{ steps.config.outputs.application_id }}" \
+            -PversionCode="${{ steps.config.outputs.version_code }}" \
+            -PversionName="${{ steps.config.outputs.version_name }}"
+
+      - name: Prepare Play Store & APK Release Assets
+        run: |
+          mkdir -p release-assets
+          if [ "${{ steps.config.outputs.signed }}" = "true" ]; then
+            cp android-app/app/build/outputs/bundle/release/app-release.aab release-assets/FortiQuick-playstore-release.aab
+            cp android-app/app/build/outputs/apk/release/app-release.apk release-assets/FortiQuick-release.apk
+          else
+            cp android-app/app/build/outputs/bundle/release/app-release.aab release-assets/FortiQuick-playstore-unsigned.aab
+            cp android-app/app/build/outputs/apk/debug/app-debug.apk release-assets/FortiQuick-android-debug.apk
+          fi
+          if [ -f android-app/app/build/outputs/mapping/release/mapping.txt ]; then
+            cp android-app/app/build/outputs/mapping/release/mapping.txt release-assets/proguard-mapping.txt
+          fi
+          rm -f android-app/release-keystore.jks
+
+      - name: Upload Play Store AAB & APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FortiQuick-playstore-v${{ steps.config.outputs.version_name }}-b${{ steps.config.outputs.version_code }}
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-apk
+          name: FortiQuick Android Play Store & APK (v${{ steps.config.outputs.version_name }} / #${{ steps.config.outputs.version_code }})
+          body: |
+            FortiQuick Android paketi otomatik olarak derlendi (targetSdk 35 / Android 15 uyumlu).
+
+            - **Paket Adı:** `${{ steps.config.outputs.application_id }}`
+            - **Sürüm:** `v${{ steps.config.outputs.version_name }}` (`versionCode: ${{ steps.config.outputs.version_code }}`)
+            - **İmza Durumu:** ${{ steps.config.outputs.signed == 'true' && 'Play Store Release Keystore ile imzalandı' || 'İmzasız AAB + Debug APK (Play Store için GitHub Secrets ekleyin)' }}
+
+            Google Play Console yüklemesi için `.aab` dosyasını, cihaza doğrudan kurulum için `.apk` dosyasını kullanın.
+          make_latest: true
+          files: |
+            release-assets/*
